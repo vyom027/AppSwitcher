@@ -100,6 +100,69 @@ impl Drop for SearchModeGuard {
 /// Close the picker after this long with no user activity.
 const PICKER_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// For a window at `content` = (x, y, w, h) inside an `img_w`×`img_h`
+/// capture: its rect in the capture (`src`) and on an `sw`×`sh` overlay
+/// (`dest`). `None` when the window (nearly) fills the capture, which then
+/// animates full screen, or when it has no visible area.
+fn windowed_rects(
+    content: (i32, i32, i32, i32),
+    img_w: u32,
+    img_h: u32,
+    sw: f32,
+    sh: f32,
+) -> Option<(D2D_RECT_F, D2D_RECT_F)> {
+    let (x, y, w, h) = content;
+    // Only the part of the window inside the capture can be drawn.
+    let left = x.max(0) as f32;
+    let top = y.max(0) as f32;
+    let right = ((x + w) as f32).min(img_w as f32);
+    let bottom = ((y + h) as f32).min(img_h as f32);
+    if right <= left || bottom <= top || img_w == 0 || img_h == 0 {
+        return None;
+    }
+    let image_area = img_w as f32 * img_h as f32;
+    if (right - left) * (bottom - top) >= image_area * 0.9 {
+        return None;
+    }
+    let kx = sw / img_w as f32;
+    let ky = sh / img_h as f32;
+    Some((
+        D2D_RECT_F { left, top, right, bottom },
+        D2D_RECT_F {
+            left: left * kx,
+            top: top * ky,
+            right: right * kx,
+            bottom: bottom * ky,
+        },
+    ))
+}
+
+/// Visible frame of `hwnd` relative to `area` (x, y, w, h), as (x, y, w, h),
+/// or `None` if it is maximized or minimized.
+fn window_rect_in(hwnd: HWND, area: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed};
+    unsafe {
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        // The visible frame, without the invisible resize border.
+        let mut r = RECT::default();
+        let framed = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut _,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !framed && GetWindowRect(hwnd, &mut r).is_err() {
+            return None;
+        }
+        Some((r.left - area.0, r.top - area.1, r.right - r.left, r.bottom - r.top))
+    }
+}
+
 fn move_within(candidates: &[usize], selected: usize, direction: i32) -> (usize, usize) {
     if candidates.is_empty() {
         return (selected, 0);
@@ -274,18 +337,18 @@ impl OverlayWindow {
         }
         let _guard = OverlayGuard(self);
         // Play the transition on the monitor of the window being left.
-        let area = unsafe {
+        let leaving = unsafe {
             let fg = GetForegroundWindow();
-            if fg.0.is_null()
-                || crate::window::foreground::is_own_window(fg)
-                || !crate::window::enumerator::is_alt_tab_window(fg)
-            {
-                // Desktop/taskbar focused: use the monitor under the cursor,
-                // matching the screen snapshot used as the "from" frame.
-                work_area()
-            } else {
-                window_work_area(fg)
-            }
+            (!fg.0.is_null()
+                && !crate::window::foreground::is_own_window(fg)
+                && crate::window::enumerator::is_alt_tab_window(fg))
+            .then_some(fg)
+        };
+        let area = match leaving {
+            Some(fg) => window_work_area(fg),
+            // Desktop/taskbar focused: use the monitor under the cursor,
+            // matching the screen snapshot used as the "from" frame.
+            None => work_area(),
         };
         let (sw, sh) = self.sync_to_area(area);
 
@@ -326,37 +389,44 @@ impl OverlayWindow {
             }
         };
 
-        // A window that isn't maximized animates at its real size and position
-        // over the current screen, instead of as a full-screen frame. `src` is
-        // the window inside its capture; `dest` is where it sits on screen.
-        let windowed = next_img.content.and_then(|(x, y, w, h)| {
-            let image_area = next_img.width as f32 * next_img.height as f32;
-            if w <= 0 || h <= 0 || (w as f32 * h as f32) >= image_area * 0.9 {
-                return None;
-            }
-            let kx = sw / next_img.width as f32;
-            let ky = sh / next_img.height as f32;
-            let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
-            Some((
-                D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
-                },
-                D2D_RECT_F {
-                    left: x * kx,
-                    top: y * ky,
-                    right: (x + w) * kx,
-                    bottom: (y + h) * ky,
-                },
-            ))
-        });
-        let draw_transition = |t: f32| match windowed {
-            Some((src, dest)) => crate::animations::windowed::render(
+        // The window that isn't maximized is the one that moves; a maximized
+        // one stays put as the background. `src` is the window inside its
+        // capture; `dest` is where it sits on screen.
+        let arrive = next_img
+            .content
+            .and_then(|c| windowed_rects(c, next_img.width, next_img.height, sw, sh));
+        let exit = if arrive.is_some() {
+            None
+        } else {
+            // Switching from a small window to a maximized one: the small one
+            // animates out of its own rectangle, revealing the maximized
+            // window that was already behind it.
+            curr_img
+                .content
+                .or_else(|| leaving.and_then(|fg| window_rect_in(fg, area)))
+                .and_then(|c| windowed_rects(c, curr_img.width, curr_img.height, sw, sh))
+        };
+        let draw_transition = |t: f32| match (arrive, exit) {
+            (Some((src, dest)), _) => crate::animations::windowed::render(
                 &anim_kind, &self.d2d, &curr_bmp, &next_bmp, src, dest, t, direction, sw, sh,
             ),
-            None => anim_kind.render(&self.d2d, &curr_bmp, &next_bmp, t, direction, sw, sh),
+            // The arrive animation played backwards with the roles swapped:
+            // the next window is the background and the current one leaves.
+            // The direction is mirrored so it still leaves the way the
+            // fingers move.
+            (None, Some((src, dest))) => crate::animations::windowed::render(
+                &anim_kind,
+                &self.d2d,
+                &next_bmp,
+                &curr_bmp,
+                src,
+                dest,
+                1.0 - t,
+                -direction,
+                sw,
+                sh,
+            ),
+            (None, None) => anim_kind.render(&self.d2d, &curr_bmp, &next_bmp, t, direction, sw, sh),
         };
 
         // 2. Pre-render initial frame 0 to D2D surface before window is shown (Zero white screen!)
@@ -1109,4 +1179,36 @@ fn has_visible_content(img: &ImageBuffer) -> bool {
     img.pixels
         .chunks_exact(16)
         .any(|px| px[0] > 15 || px[1] > 15 || px[2] > 15)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windowed_rects;
+
+    #[test]
+    fn small_window_gets_matching_src_and_dest() {
+        let (src, dest) = windowed_rects((100, 50, 400, 300), 1000, 800, 1000.0, 800.0).unwrap();
+        assert_eq!((src.left, src.top, src.right, src.bottom), (100.0, 50.0, 500.0, 350.0));
+        assert_eq!((dest.left, dest.top, dest.right, dest.bottom), (100.0, 50.0, 500.0, 350.0));
+    }
+
+    #[test]
+    fn dest_scales_to_the_overlay() {
+        let (_, dest) = windowed_rects((100, 100, 200, 100), 1000, 500, 2000.0, 1000.0).unwrap();
+        assert_eq!((dest.left, dest.top, dest.right, dest.bottom), (200.0, 200.0, 600.0, 400.0));
+    }
+
+    #[test]
+    fn nearly_full_or_empty_windows_animate_full_screen() {
+        assert!(windowed_rects((0, 0, 1000, 800), 1000, 800, 1000.0, 800.0).is_none());
+        assert!(windowed_rects((10, 10, 970, 780), 1000, 800, 1000.0, 800.0).is_none());
+        assert!(windowed_rects((10, 10, 0, 300), 1000, 800, 1000.0, 800.0).is_none());
+        assert!(windowed_rects((2000, 10, 300, 300), 1000, 800, 1000.0, 800.0).is_none());
+    }
+
+    #[test]
+    fn partly_off_screen_window_is_clamped() {
+        let (src, _) = windowed_rects((-100, 700, 400, 300), 1000, 800, 1000.0, 800.0).unwrap();
+        assert_eq!((src.left, src.top, src.right, src.bottom), (0.0, 700.0, 300.0, 800.0));
+    }
 }
