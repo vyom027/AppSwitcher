@@ -137,6 +137,13 @@ fn windowed_rects(
     ))
 }
 
+/// A captured frame to hand to the switch, or `None` for a placeholder so
+/// the switch captures the window again (often already cached by then)
+/// instead of skipping its animation.
+fn real_frame(frame: Option<&Option<ImageBuffer>>) -> Option<ImageBuffer> {
+    frame.cloned().flatten().filter(|img| !img.placeholder)
+}
+
 /// Out-cubic: fast start, gentle landing (arrivals and full-screen switches).
 fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
@@ -771,8 +778,8 @@ impl OverlayWindow {
             let mod_vk = if use_ctrl { VK_CONTROL } else { VK_MENU };
             let is_mod_down = unsafe { (GetAsyncKeyState(mod_vk.0 as i32) as u16 & 0x8000) != 0 };
             if !is_mod_down {
-                let curr_img = raw_images.first().cloned().flatten();
-                let next_img = raw_images.get(initial).cloned().flatten();
+                let curr_img = real_frame(raw_images.first());
+                let next_img = real_frame(raw_images.get(initial));
                 return Some((initial, curr_img, next_img));
             }
         }
@@ -1203,11 +1210,11 @@ impl OverlayWindow {
         let target_hwnd = windows[selected].hwnd;
         let original_idx = original.iter().position(|w| w.hwnd == target_hwnd)?;
         let curr_img = if windows[0].hwnd == original[0].hwnd {
-            raw_images.first().cloned().flatten()
+            real_frame(raw_images.first())
         } else {
             None
         };
-        let next_img = raw_images.get(selected).cloned().flatten();
+        let next_img = real_frame(raw_images.get(selected));
         Some((original_idx, curr_img, next_img))
     }
 }

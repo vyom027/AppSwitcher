@@ -442,6 +442,16 @@ fn cache_frame(hwnd: isize, captured_at: Instant, image: ImageBuffer) {
     }
 }
 
+/// Cache a finished capture from a worker thread. Done by the worker itself
+/// so a frame that arrives after the caller stopped waiting is not lost: the
+/// next switch to that window then starts with a real frame. Placeholders are
+/// not cached.
+fn keep_frame(hwnd: isize, frame: &Option<ImageBuffer>) {
+    if let Some(img) = frame.as_ref().filter(|i| !i.placeholder) {
+        cache_frame(hwnd, Instant::now(), img.clone());
+    }
+}
+
 static IS_PREWARMING_WINDOWS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -667,8 +677,14 @@ fn compose_over_backdrop(win: &ImageBuffer, dx: i32, dy: i32, ww: u32, wh: u32) 
     }
 }
 
+/// How long a switch waits for the window it is switching to. A covered
+/// window drawn with DirectComposition (File Explorer, browsers) took
+/// 100-126 ms to capture in testing, so 60 ms made those switches skip their
+/// animation. Fast windows still return as soon as they are captured.
+const SWITCH_CAPTURE_BUDGET: Duration = Duration::from_millis(250);
+
 pub fn capture_window_image(hwnd: HWND) -> Option<ImageBuffer> {
-    capture_window_image_timed(hwnd, Duration::from_millis(60))
+    capture_window_image_timed(hwnd, SWITCH_CAPTURE_BUDGET)
 }
 
 pub fn capture_window_image_timed(hwnd: HWND, timeout: Duration) -> Option<ImageBuffer> {
@@ -699,14 +715,12 @@ pub fn capture_window_image_timed(hwnd: HWND, timeout: Duration) -> Option<Image
     thread::spawn(move || {
         let h = HWND(h_raw as *mut _);
         let res = capture_window_image_uncached(h);
+        keep_frame(h_raw as isize, &res);
         let _ = tx.send(res);
     });
 
     match rx.recv_timeout(timeout) {
-        Ok(Some(buf)) => {
-            cache_frame(raw, Instant::now(), buf.clone());
-            Some(buf)
-        }
+        Ok(Some(buf)) => Some(buf),
         Ok(None) | Err(_) => {
             // Timed out or unresponsive app: fallback to stale cached frame or placeholder
             let stale = {
@@ -940,6 +954,7 @@ pub fn capture_windows_parallel(hwnds: &[HWND]) -> Vec<Option<ImageBuffer>> {
         thread::spawn(move || {
             let h = HWND(h_raw as *mut _);
             let img = capture_window_image_uncached(h);
+            keep_frame(h_raw as isize, &img);
             let _ = tx_w.send((idx, img));
         });
     }
@@ -951,10 +966,7 @@ pub fn capture_windows_parallel(hwnds: &[HWND]) -> Vec<Option<ImageBuffer>> {
             break;
         }
         match rx.recv_timeout(rem) {
-            Ok((idx, Some(img))) => {
-                cache_frame(hwnds[idx].0 as isize, Instant::now(), img.clone());
-                results[idx] = Some(img);
-            }
+            Ok((idx, Some(img))) => results[idx] = Some(img),
             Ok((idx, None)) => {
                 let title = get_window_title_safe(hwnds[idx]);
                 results[idx] = Some(create_placeholder(&title, 480, 300));
@@ -1015,3 +1027,4 @@ mod tests {
         assert!(placeholder.window_only().is_none());
     }
 }
+
