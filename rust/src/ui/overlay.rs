@@ -137,6 +137,60 @@ fn windowed_rects(
     ))
 }
 
+/// Out-cubic: fast start, gentle landing (arrivals and full-screen switches).
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Smoothstep: gentle start and finish (a window leaving).
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn overlaps(a: &windows::Win32::Foundation::RECT, b: &windows::Win32::Foundation::RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// First entry of `below` (windows in stacking order, top first) whose rect
+/// overlaps `rect`.
+fn first_overlapping<T: Copy>(below: &[(T, windows::Win32::Foundation::RECT)], rect: &windows::Win32::Foundation::RECT) -> Option<T> {
+    below.iter().find(|(_, r)| overlaps(r, rect)).map(|&(id, _)| id)
+}
+
+/// The switchable window directly behind `hwnd`: the first one below it in
+/// the stacking order that overlaps it, i.e. what shows around and under it.
+fn window_behind(hwnd: HWND) -> Option<HWND> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GetWindowRect, IsIconic, GW_HWNDNEXT};
+    unsafe {
+        let mut own = RECT::default();
+        GetWindowRect(hwnd, &mut own).ok()?;
+        let mut below = Vec::new();
+        let mut h = GetWindow(hwnd, GW_HWNDNEXT).ok()?;
+        // Bounded walk: the z-order list ends with a null handle.
+        for _ in 0..1024 {
+            if h.0.is_null() {
+                break;
+            }
+            if crate::window::enumerator::is_alt_tab_window(h) && !IsIconic(h).as_bool() {
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_ok() {
+                    below.push((h, r));
+                    if overlaps(&r, &own) {
+                        break; // found it; nothing further down is visible here
+                    }
+                }
+            }
+            h = match GetWindow(h, GW_HWNDNEXT) {
+                Ok(next) => next,
+                Err(_) => break,
+            };
+        }
+        first_overlapping(&below, &own)
+    }
+}
+
 /// Visible frame of `hwnd` relative to `area` (x, y, w, h), as (x, y, w, h),
 /// or `None` if it is maximized or minimized.
 fn window_rect_in(hwnd: HWND, area: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
@@ -395,25 +449,40 @@ impl OverlayWindow {
         let arrive = next_img
             .content
             .and_then(|c| windowed_rects(c, next_img.width, next_img.height, sw, sh));
-        let exit = if arrive.is_some() {
+        // Switching from a small window to a maximized one that is directly
+        // behind it: the small one animates out of its own rectangle,
+        // revealing the window that was already there. If something else is
+        // behind it (e.g. Word behind Notepad while switching to a browser),
+        // the whole screen changes, so the full-screen transition is used.
+        let next_is_behind = leaving.is_some_and(|fg| window_behind(fg) == Some(next_hwnd));
+        let exit = if arrive.is_some() || !next_is_behind {
             None
         } else {
-            // Switching from a small window to a maximized one: the small one
-            // animates out of its own rectangle, revealing the maximized
-            // window that was already behind it.
             curr_img
                 .content
                 .or_else(|| leaving.and_then(|fg| window_rect_in(fg, area)))
                 .and_then(|c| windowed_rects(c, curr_img.width, curr_img.height, sw, sh))
         };
+        // `t` is raw progress (0..1); each mode applies its own easing.
         let draw_transition = |t: f32| match (arrive, exit) {
             (Some((src, dest)), _) => crate::animations::windowed::render(
-                &anim_kind, &self.d2d, &curr_bmp, &next_bmp, src, dest, t, direction, sw, sh,
+                &anim_kind,
+                &self.d2d,
+                &curr_bmp,
+                &next_bmp,
+                src,
+                dest,
+                ease_out(t),
+                direction,
+                sw,
+                sh,
             ),
             // The arrive animation played backwards with the roles swapped:
             // the next window is the background and the current one leaves.
             // The direction is mirrored so it still leaves the way the
-            // fingers move.
+            // fingers move. Its own ease-in-out makes it start gently and
+            // glide off, instead of the arrive curve run backwards (which
+            // would lurch away on the first frame).
             (None, Some((src, dest))) => crate::animations::windowed::render(
                 &anim_kind,
                 &self.d2d,
@@ -421,12 +490,14 @@ impl OverlayWindow {
                 &curr_bmp,
                 src,
                 dest,
-                1.0 - t,
+                1.0 - ease_in_out(t),
                 -direction,
                 sw,
                 sh,
             ),
-            (None, None) => anim_kind.render(&self.d2d, &curr_bmp, &next_bmp, t, direction, sw, sh),
+            (None, None) => {
+                anim_kind.render(&self.d2d, &curr_bmp, &next_bmp, ease_out(t), direction, sw, sh)
+            }
         };
 
         // 2. Pre-render initial frame 0 to D2D surface before window is shown (Zero white screen!)
@@ -477,9 +548,6 @@ impl OverlayWindow {
                 }
             }
 
-            // Out-Cubic easing curve for organic motion
-            let eased_t = 1.0 - (1.0 - t).powi(3);
-
             self.d2d.begin_draw();
 
             // 1. Draw photorealistic blurred frosted desktop backdrop
@@ -498,8 +566,8 @@ impl OverlayWindow {
                 self.d2d.clear(0.06, 0.08, 0.12, 1.0);
             }
 
-            // 2. Render animation
-            draw_transition(eased_t);
+            // 2. Render animation (easing is applied per mode)
+            draw_transition(t);
 
             let _ = self.d2d.end_draw();
 
@@ -1183,7 +1251,42 @@ fn has_visible_content(img: &ImageBuffer) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::windowed_rects;
+    use super::{ease_in_out, ease_out, first_overlapping, windowed_rects};
+    use windows::Win32::Foundation::RECT;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn window_behind_is_the_first_overlapping_one_down_the_stack() {
+        let notepad = r(500, 200, 1400, 800);
+        // Top to bottom: a small window off to the side, then Word
+        // (maximized), then a browser (maximized).
+        let below = [("side", r(0, 0, 300, 300)), ("word", r(0, 0, 1920, 1040)), ("browser", r(0, 0, 1920, 1040))];
+        assert_eq!(first_overlapping(&below, &notepad), Some("word"));
+    }
+
+    #[test]
+    fn nothing_behind_when_nothing_overlaps() {
+        let notepad = r(500, 200, 900, 600);
+        let below = [("left", r(0, 0, 400, 400)), ("below", r(0, 700, 400, 900))];
+        assert_eq!(first_overlapping(&below, &notepad), None);
+        // Touching edges is not overlapping.
+        assert_eq!(first_overlapping(&[("edge", r(900, 200, 1200, 600))], &notepad), None);
+    }
+
+    #[test]
+    fn exit_easing_starts_and_ends_gently() {
+        // Leaving moves slowly at first, unlike the arrive curve run backwards.
+        let step = 0.05;
+        let exit_first_frame = ease_in_out(step);
+        let reversed_arrive_first_frame = ease_out(step);
+        assert!(exit_first_frame < reversed_arrive_first_frame / 5.0);
+        assert_eq!(ease_in_out(0.0), 0.0);
+        assert_eq!(ease_in_out(1.0), 1.0);
+        assert_eq!(ease_out(1.0), 1.0);
+    }
 
     #[test]
     fn small_window_gets_matching_src_and_dest() {
